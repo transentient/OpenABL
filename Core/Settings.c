@@ -67,6 +67,29 @@ SettingsNextBootSource (
   }
 }
 
+VOID
+SettingsPrevBootSource (
+  IN OUT SETTINGS        *Settings,
+  IN CONST SETTINGS_CAPS *Caps
+)
+{
+  switch (Settings->BootSource) {
+  case BOOT_SOURCE_AUTO:
+    Settings->BootSource = Caps->UsbHost ? BOOT_SOURCE_USB : BOOT_SOURCE_SD;
+    break;
+  case BOOT_SOURCE_USB:
+    Settings->BootSource = BOOT_SOURCE_SD;
+    break;
+  case BOOT_SOURCE_SD:
+    Settings->BootSource =
+      Caps->CfwOnInternal ? BOOT_SOURCE_INTERNAL : BOOT_SOURCE_AUTO;
+    break;
+  case BOOT_SOURCE_INTERNAL:
+    Settings->BootSource = BOOT_SOURCE_AUTO;
+    break;
+  }
+}
+
 BOOLEAN
 SettingsBootSourceVisible (
   IN CONST SETTINGS      *Settings,
@@ -108,6 +131,28 @@ SettingsNextRotation (IN OUT SETTINGS *Settings)
   }
 }
 
+VOID
+SettingsPrevRotation (IN OUT SETTINGS *Settings)
+{
+  switch (Settings->Rotation) {
+  case ROTATION_AUTO:
+    Settings->Rotation = 270;
+    break;
+  case 270:
+    Settings->Rotation = 180;
+    break;
+  case 180:
+    Settings->Rotation = 90;
+    break;
+  case 90:
+    Settings->Rotation = 0;
+    break;
+  default:
+    Settings->Rotation = ROTATION_AUTO;
+    break;
+  }
+}
+
 UINT16
 SettingsEffectiveRotation (IN CONST SETTINGS *Settings)
 {
@@ -136,9 +181,32 @@ SettingsNextTimeout (IN OUT SETTINGS *Settings)
 }
 
 VOID
+SettingsPrevTimeout (IN OUT SETTINGS *Settings)
+{
+  UINTN Count = sizeof (gSettingsTimeoutChoices);
+  UINTN Index = 0;
+
+  while (Index < Count &&
+         gSettingsTimeoutChoices[Index] != Settings->MenuTimeoutS) {
+    Index++;
+  }
+  if (Index == Count) {
+    Index = 0;
+  }
+  Settings->MenuTimeoutS = gSettingsTimeoutChoices[(Index + Count - 1) % Count];
+}
+
+VOID
 SettingsNextLanguage (IN OUT SETTINGS *Settings)
 {
   Settings->Language = (UINT8)((Settings->Language + 1) % SETTINGS_LANGUAGES);
+}
+
+VOID
+SettingsPrevLanguage (IN OUT SETTINGS *Settings)
+{
+  Settings->Language =
+    (UINT8)((Settings->Language + SETTINGS_LANGUAGES - 1) % SETTINGS_LANGUAGES);
 }
 
 CONST CHAR8 *

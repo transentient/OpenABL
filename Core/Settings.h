@@ -121,6 +121,13 @@ SettingsNextBootSource (
   IN CONST SETTINGS_CAPS *Caps
 );
 
+// Cycles BootSource in reverse order, skipping what the platform lacks.
+VOID
+SettingsPrevBootSource (
+  IN OUT SETTINGS        *Settings,
+  IN CONST SETTINGS_CAPS *Caps
+);
+
 // Hidden for Android, and when the SD card is the only real choice.
 BOOLEAN
 SettingsBootSourceVisible (
@@ -135,6 +142,10 @@ SettingsModelVisible (IN CONST SETTINGS *Settings);
 VOID
 SettingsNextRotation (IN OUT SETTINGS *Settings);
 
+// Cycles Auto -> 270 -> 180 -> 90 -> 0 -> Auto.
+VOID
+SettingsPrevRotation (IN OUT SETTINGS *Settings);
+
 // Returns the rotation to apply now, in degrees clockwise.
 UINT16
 SettingsEffectiveRotation (IN CONST SETTINGS *Settings);
@@ -143,9 +154,17 @@ SettingsEffectiveRotation (IN CONST SETTINGS *Settings);
 VOID
 SettingsNextTimeout (IN OUT SETTINGS *Settings);
 
+// Moves to the previous timeout choice. An unlisted value counts as the first.
+VOID
+SettingsPrevTimeout (IN OUT SETTINGS *Settings);
+
 // Moves to the next language.
 VOID
 SettingsNextLanguage (IN OUT SETTINGS *Settings);
+
+// Moves to the previous language.
+VOID
+SettingsPrevLanguage (IN OUT SETTINGS *Settings);
 
 // Returns the menu label for what volume up does at boot.
 CONST CHAR8 *

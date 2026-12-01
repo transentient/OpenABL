@@ -114,6 +114,10 @@ DisplayOpenPanel (OUT DISPLAY *Out)
 }
 
 #if defined(__aarch64__)
+STATIC UINT32 *mSm8250ShadowFb = NULL;
+STATIC BOOLEAN mSm8250TearInit = FALSE;
+STATIC BOOLEAN mSm8250Frozen   = FALSE;
+
 STATIC inline UINT32
 DisplayNowUs (VOID)
 {
@@ -121,7 +125,120 @@ DisplayNowUs (VOID)
   __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r"(Ticks));
   return (UINT32)(Ticks * 10ULL / 192ULL);
 }
+
+STATIC VOID
+FlushCacheRange (
+  IN UINTN Start,
+  IN UINTN End
+)
+{
+  for (UINTN Addr = Start & ~(UINTN)63U; Addr < End; Addr += 64U) {
+    __asm__ volatile ("dc cvac, %0" : : "r"(Addr) : "memory");
+  }
+  __asm__ volatile ("dsb sy" : : : "memory");
+}
 #endif
+
+VOID
+DisplayFreezeScanout (VOID)
+{
+#if defined(__aarch64__)
+  UINT32 WaitStartUs;
+  UINT32 CurSrc;
+  UINT32 VsyncCfg;
+  UINT32 PpVsyncCfg;
+  UINTN  FbSize = 1080U * 1920U * 4U;
+
+  if (mSm8250Frozen) {
+    return;
+  }
+  // Match SM8250 Command-Mode DSI0 (DSI_0_CTRL ENABLE | CMD_MODE_EN = 0x5)
+  // scanning out from XBL's 0x9C000000 Display Reserved aperture.
+  if ((*(volatile CONST UINT32 *)(UINTN)0x0AE94004ULL & 0x5U) != 0x5U ||
+      (*(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL & 0xFE000000U) !=
+        0x9C000000U) {
+    return;
+  }
+
+  // Wait for any pending page-flip flush to be consumed.
+  WaitStartUs = DisplayNowUs ();
+  while ((*(volatile CONST UINT32 *)(UINTN)0x0AE02018ULL & 0x1U) != 0U) {
+    if (DisplayNowUs () - WaitStartUs > 30000U) {
+      break;
+    }
+  }
+
+  // Ensure SSPP_VIG0_SRC0_ADDR points at the primary 0x9C000000 base inside
+  // XBL's 8 MiB Display Reserved carveout before Reclaim() promotes any DRAM.
+  CurSrc = *(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL;
+  if (CurSrc != 0x9C000000U) {
+    if (mSm8250ShadowFb) {
+      gBS->CopyMem ((VOID *)(UINTN)0x9C000000ULL, mSm8250ShadowFb, FbSize);
+    } else {
+      gBS->CopyMem (
+        (VOID *)(UINTN)0x9C000000ULL, (VOID *)(UINTN)CurSrc, FbSize
+      );
+    }
+    FlushCacheRange (0x9C000000U, 0x9C000000U + FbSize);
+    *(volatile UINT32 *)(UINTN)0x0AE05014ULL = 0x9C000000U;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    *(volatile UINT32 *)(UINTN)0x0AE02018ULL = 0x00000001U;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    WaitStartUs = DisplayNowUs ();
+    while ((*(volatile CONST UINT32 *)(UINTN)0x0AE02018ULL & 0x1U) != 0U) {
+      if (DisplayNowUs () - WaitStartUs > 30000U) {
+        break;
+      }
+    }
+  }
+
+  // Give the panel one full 60 Hz refresh (25 ms) so the final splash frame is
+  // completely latched into the Command-Mode AMOLED's internal SRAM GRAM.
+  gBS->Stall (25000);
+
+  // Disconnect external TE and disable hardware Autorefresh on INTF_1 and PP_0
+  // so no new Command-Mode frame kickoffs start after this point.
+  VsyncCfg = *(volatile CONST UINT32 *)(UINTN)0x0AE6BA88ULL;
+  *(volatile UINT32 *)(UINTN)0x0AE6BA88ULL = VsyncCfg & ~0x00100000U;
+  *(volatile UINT32 *)(UINTN)0x0AE6BAB4ULL = 0U;
+  PpVsyncCfg = *(volatile CONST UINT32 *)(UINTN)0x0AE71004ULL;
+  *(volatile UINT32 *)(UINTN)0x0AE71004ULL = PpVsyncCfg & ~0x00100000U;
+  *(volatile UINT32 *)(UINTN)0x0AE71030ULL = 0U;
+  __asm__ volatile ("dsb sy" : : : "memory");
+
+  // Wait one full frame (25 ms) for any already-started DSC frame transfer to
+  // finish cleanly into panel SRAM GRAM before disabling TearCheck and SSPP.
+  gBS->Stall (25000);
+
+  *(volatile UINT32 *)(UINTN)0x0AE6BA84ULL = 0U;
+  *(volatile UINT32 *)(UINTN)0x0AE6B0A8ULL = 0U;
+  *(volatile UINT32 *)(UINTN)0x0AE71000ULL = 0U;
+
+  // Detach SSPP_VIG0 fetch/blend on CTL_0 without asserting CTL_START: the
+  // Command-Mode panel holds the splash from its own SRAM GRAM while DPU
+  // performs zero AXI/SMMU memory reads across ExitBootServices() and Linux's
+  // arm-smmu reset.
+  *(volatile UINT32 *)(UINTN)0x0AE02000ULL = 0x01000000U;
+  *(volatile UINT32 *)(UINTN)0x0AE020FCULL = 0U;
+  *(volatile UINT32 *)(UINTN)0x0AE0212CULL = 0U;
+  *(volatile UINT32 *)(UINTN)0x0AE02018ULL = 0x00020041U;
+  __asm__ volatile ("dsb sy" : : : "memory");
+
+  mSm8250Frozen = TRUE;
+#endif
+}
+
+VOID
+DisplayUnfreezeScanout (VOID)
+{
+#if defined(__aarch64__)
+  if (!mSm8250Frozen) {
+    return;
+  }
+  mSm8250Frozen   = FALSE;
+  mSm8250TearInit = FALSE;
+#endif
+}
 
 VOID
 DisplayBlit (
@@ -141,13 +258,13 @@ DisplayBlit (
     return;
   }
 #if defined(__aarch64__)
-  if (Info->HorizontalResolution == 1080 && Info->VerticalResolution == 1920 &&
+  if (!mSm8250Frozen && Info->HorizontalResolution == 1080 &&
+      Info->VerticalResolution == 1920 &&
       (*(volatile CONST UINT32 *)(UINTN)0x0AE94004ULL & 0x1U) != 0U &&
       (*(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL & 0xFE000000U) ==
         0x9C000000U) {
-    STATIC UINT32 *mShadowFb     = NULL;
     STATIC BOOLEAN mRingInit     = FALSE;
-    STATIC BOOLEAN mTearInit     = FALSE;
+    STATIC BOOLEAN mCanDoubleBuf = FALSE;
     STATIC UINT64  mDirtyMask[2] = {0};
     CONST UINT64   AllStripsMask = (1ULL << 60) - 1ULL;
     UINT32         WaitStartUs;
@@ -162,15 +279,23 @@ DisplayBlit (
     UINT64         CleanMask;
     UINT64         DstBase;
 
-    if (!mShadowFb) {
-      mShadowFb = AllocatePool (FbSize);
-      if (mShadowFb) {
-        ZeroMem (mShadowFb, FbSize);
+    if (!mSm8250ShadowFb) {
+      mSm8250ShadowFb = AllocatePool (FbSize);
+      if (mSm8250ShadowFb) {
+        ZeroMem (mSm8250ShadowFb, FbSize);
       }
     }
 
     if (!mRingInit) {
-      mRingInit     = TRUE;
+      UINT64 RegionBase = 0;
+      UINT64 RegionLen  = 0;
+
+      mRingInit = TRUE;
+      if (HandoverDisplayRegion (&RegionBase, &RegionLen) &&
+          RegionBase <= 0x9C000000ULL &&
+          RegionBase + RegionLen >= 0x9D000000ULL) {
+        mCanDoubleBuf = TRUE;
+      }
       mDirtyMask[0] = AllStripsMask;
       mDirtyMask[1] = AllStripsMask;
     }
@@ -182,10 +307,11 @@ DisplayBlit (
     // physical 60 Hz TE rising edge on GPIO 66 resets rd_ptr_line_count to 0
     // (instead of counting to 0xFFFF = 566 ms) and kicks off the DSI frame
     // transfer 21 lines (0.18 ms) into the panel's 8.50 ms VBLANK.
-    if (!mTearInit) {
+    if (!mSm8250TearInit) {
       UINT32 VsyncCfg = *(volatile CONST UINT32 *)(UINTN)0x0AE6BA88ULL;
-      mTearInit       = TRUE;
+      mSm8250TearInit = TRUE;
       *(volatile UINT32 *)(UINTN)0x0AE6BA88ULL = VsyncCfg | 0x00100000U;
+      *(volatile UINT32 *)(UINTN)0x0AE6BA84ULL = 1U;
       *(volatile UINT32 *)(UINTN)0x0AE6B0A8ULL = 1U;
       __asm__ volatile ("dsb sy" : : : "memory");
     }
@@ -199,13 +325,15 @@ DisplayBlit (
     }
 
     ScanoutIdx =
-      ((*(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL) >= 0x9C800000U) ? 1U
-                                                                        : 0U;
-    NextIdx    = ScanoutIdx ^ 1U;
+      (mCanDoubleBuf &&
+       (*(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL) >= 0x9C800000U)
+        ? 1U
+        : 0U;
+    NextIdx    = mCanDoubleBuf ? (ScanoutIdx ^ 1U) : 0U;
     FirstStrip = Y / 32U;
     LastStrip  = (Y + H - 1U) / 32U;
     BlitMask   = ((2ULL << LastStrip) - 1ULL) & ~((1ULL << FirstStrip) - 1ULL);
-    CopyMask   = mDirtyMask[NextIdx];
+    CopyMask   = mCanDoubleBuf ? mDirtyMask[NextIdx] : 0ULL;
     if (X == 0 && Y == 0 && W == Info->HorizontalResolution &&
         H == Info->VerticalResolution) {
       CopyMask = 0ULL;
@@ -213,8 +341,8 @@ DisplayBlit (
     CleanMask = CopyMask | BlitMask;
     DstBase   = 0x9C000000ULL + (UINT64)NextIdx * 0x00800000ULL;
 
-    if (mShadowFb) {
-      UINT8 *ShadowBytes = (UINT8 *)mShadowFb;
+    if (mSm8250ShadowFb) {
+      UINT8 *ShadowBytes = (UINT8 *)mSm8250ShadowFb;
       if (X == 0 && W == Info->HorizontalResolution &&
           Stride == Info->PixelsPerScanLine) {
         gBS->CopyMem (
@@ -253,16 +381,17 @@ DisplayBlit (
           StripEnd++;
         }
         UINTN End = (UINTN)DstBase + (UINTN)StripEnd * 32U * Pitch;
-        for (UINTN Addr = Start; Addr < End; Addr += 64U) {
-          __asm__ volatile ("dc cvac, %0" : : "r"(Addr) : "memory");
-        }
+        FlushCacheRange (Start, End);
         Strip = StripEnd - 1U;
       }
     }
-    __asm__ volatile ("dsb sy" : : : "memory");
 
-    mDirtyMask[ScanoutIdx] |= BlitMask;
-    mDirtyMask[NextIdx]     = 0ULL;
+    if (mCanDoubleBuf) {
+      mDirtyMask[ScanoutIdx] |= BlitMask;
+      mDirtyMask[NextIdx]     = 0ULL;
+    } else {
+      mDirtyMask[0] = 0ULL;
+    }
 
     // Commit SSPP_VIG0_SRC0_ADDR and arm CTL_0_FLUSH (BIT(0) VIG0) for the
     // next TE-gated hardware autorefresh kickoff.

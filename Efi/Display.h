@@ -57,4 +57,15 @@ DisplayBlit (
   IN UINT32        H
 );
 
+// Latches the final splash frame in Display Reserved / panel SRAM GRAM and
+// stops DPU hardware TearCheck/Autorefresh DMA before OS handover so SMMU
+// initialization cannot fault mid-frame.
+VOID
+DisplayFreezeScanout (VOID);
+
+// Re-allows DisplayBlit to arm TearCheck if starting an OS image failed and
+// returned to the OpenABL menu.
+VOID
+DisplayUnfreezeScanout (VOID);
+
 #endif

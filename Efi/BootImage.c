@@ -20,6 +20,7 @@
 #include "Core/EfiData.h"
 #include "Core/KernelCmdLine.h"
 #include "Efi/Abl.h"
+#include "Efi/Display.h"
 #include "Efi/DisplayHandover.h"
 #include "Efi/Files.h"
 #include "Efi/Handover.h"
@@ -479,6 +480,7 @@ LayOut (
     UsbHostOsHandoff ();
   }
   HandoverHypUartOff ();
+  DisplayFreezeScanout ();
   DisplayHandoverKeepSplash (SplashHasRegion (Dtb.Data, Dtb.Len));
   Layout = (OPENABL_KERNEL){
     .KernelAddr  = KernelAddr,
@@ -489,6 +491,7 @@ LayOut (
     .CmdLine     = (CONST CHAR8 *)Cmdline.Data,
   };
   Status = MenuHostStartKernel (Host, &Layout);
+  DisplayUnfreezeScanout ();
   SAY (Log, "the ABL couldn't start the kernel (%s)", STATUS_STR (Status));
   BufferFree (&Cmdline);
   BufferFree (&Dtb);

@@ -193,6 +193,9 @@ HandoverBefore (
     .Version       = Ctx->Version,
   };
 
+#ifdef OABL_CARD_LOGO
+  MenuAnimFinish ();
+#endif
   HoldSplashMinimum ();
   HandoverPrepare (&Prepare, gMenuEfiLog);
 }

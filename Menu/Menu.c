@@ -761,12 +761,30 @@ LearnModelRotation (IN OUT MENU_STATE *M)
   EFI_STATUS     Status;
   CHAR8          Text[8];
 
+  // When a model is already selected, its rotation is already cached in NV,
+  // and the handheld gamepad is already configured, skip rescanning every
+  // volume (such as when cycling Boot Source).
+  if (M->Stored.Model[0] && mKeys.PadConfigured) {
+    OABL_BUFFER Owner = {0};
+    BOOLEAN     Same  = MenuVarGet (KEY_ROTATION_FOR, &Owner) &&
+                        TextEq (
+                          (OABL_TEXT){(CONST CHAR8 *)Owner.Data, Owner.Len},
+                          TextOf (M->Stored.Model)
+                        );
+    BufferFree (&Owner);
+    if (Same) {
+      return;
+    }
+  }
+
   Status = FindModels (M, FALSE, &Found);
   if (EFI_ERROR (Status)) {
     MenuLog (
       "couldn't look up the model's devicetree: %s", MENU_STATUS (Status)
     );
-    InputKeysConfigureGamepad (&mKeys, NULL);
+    if (!mKeys.PadConfigured) {
+      InputKeysConfigureGamepad (&mKeys, NULL);
+    }
     return;
   }
   if (!Found.Count && M->Stored.BootSource != BOOT_SOURCE_AUTO) {
@@ -1645,6 +1663,10 @@ NextPending (IN OUT PENDING_COMMANDS *Pending)
   return Command;
 }
 
+// Coalesce rapid setting cycles before flushing NV variables and rescanning
+// drives, so cycling Boot Source stays responsive and never stalls UART input.
+#define SETTINGS_SAVE_DEBOUNCE_MS 1200ULL
+
 MENU_END
 MenuRun (
   IN CONST MENU_HOST *Host,
@@ -1655,7 +1677,9 @@ MenuRun (
   STATIC MENU_STATE M;
   STATIC CHAR8      Version[64];
   DEVICE_INFO       Info;
-  PENDING_COMMANDS  Pending = {0};
+  PENDING_COMMANDS  Pending     = {0};
+  BOOLEAN           SavePending = FALSE;
+  UINT64            SaveAt      = 0;
   PANEL             Panel;
   SCHEME            Scheme;
   QCOM_CHIP         Chip;
@@ -1768,7 +1792,13 @@ MenuRun (
     // Once an uninstall waits to restart into recovery, keys and timers do
     // nothing, so its settings can't be changed back before the wipe.
     for (UINTN Index = 0; Index < Events.Count && !M.RestartAt; Index++) {
-      Pend (&Pending, AppInput (&mApp, Events.Items[Index]));
+      COMMAND Cmd = AppInput (&mApp, Events.Items[Index]);
+      if (Cmd.Kind == COMMAND_SAVE_SETTINGS && mApp.Screen == SCREEN_MENU) {
+        SavePending = TRUE;
+        SaveAt      = ClockNowMs () + SETTINGS_SAVE_DEBOUNCE_MS;
+      } else {
+        Pend (&Pending, Cmd);
+      }
     }
     VecFree (&Events);
     {
@@ -1797,6 +1827,16 @@ MenuRun (
       // The ABL reads misc's boot-recovery on any restart.
       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
     }
+    // Flush debounced settings once cycling settles, or immediately before any
+    // other command or screen transition runs.
+    if (SavePending &&
+        (Pending.Count || mApp.Screen != SCREEN_MENU ||
+         ClockNowMs () >= SaveAt)) {
+      SavePending = FALSE;
+      ViewSettle ();
+      RunCommand (&M, (COMMAND){.Kind = COMMAND_SAVE_SETTINGS});
+      continue;
+    }
     // Commands run after the frame is on screen.
     if (Pending.Count) {
       ViewSettle ();
@@ -1813,6 +1853,10 @@ MenuRun (
     for (;;) {
       Status = MenuHostPoll (&M.Host);
       if (Status != EFI_SUCCESS) {
+        if (SavePending) {
+          SavePending = FALSE;
+          RunCommand (&M, (COMMAND){.Kind = COMMAND_SAVE_SETTINGS});
+        }
         MenuLog ("the ABL asked to leave (%s)", MENU_STATUS (Status));
         InputKeysClose (&mKeys);
         ViewDone ();

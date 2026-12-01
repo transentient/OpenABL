@@ -22,6 +22,7 @@
 #include "Base/Memory.h"
 #include "Core/Carveouts.h"
 #include "Core/EfiData.h"
+#include "Efi/Display.h"
 #include "Efi/Dxe.h"
 #include "Efi/Models.h"
 #include "Efi/Qcom.h"
@@ -651,6 +652,9 @@ HandoverPrepare (
   IN LOG_SINK                Log
 )
 {
+  // Freeze Command-Mode DPU scanout into panel SRAM GRAM before Reclaim()
+  // promotes any DRAM adjacent to Display Reserved or Linux resets arm-smmu.
+  DisplayFreezeScanout ();
   // First, so nothing allocated for the OS below lands in a carveout.
   ReserveCarveouts (Log);
   FirmwareTables (Prepare->Version, Log);
@@ -694,6 +698,7 @@ HandoverBootReturned (IN LOG_SINK Log)
   UINT64               Len  = mStagingLen;
   EFI_STATUS           Status;
 
+  DisplayUnfreezeScanout ();
   mStagingBase = mStagingLen = 0;
   if (Len == 0) {
     return;

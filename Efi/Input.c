@@ -583,7 +583,11 @@ GeniUartInit (
   RegWrite32 (Uart + 0x25C, 0x2U);
   RegWrite32 (Uart + 0x268, 0x8U);
   RegWrite32 (Uart + 0x26C, 0x0U);
-  RegWrite32 (Uart + 0x280, 0x0U);
+  // Preserve hardware reset defaults in SE_UART_RX_TRANS_CFG (notably BIT(1)
+  // UART_RX_STALE_CHAR_EN), only clearing UART_RX_PAR_EN (BIT(4)), matching
+  // Linux qcom_geni_serial_set_termios(). Clearing BIT(1) breaks Linux RX DMA
+  // stale EOT detection on boots launched from the OpenABL menu.
+  RegWrite32 (Uart + 0x280, (RegRead32 (Uart + 0x280) & ~0x10U) | 0x2U);
   RegWrite32 (Uart + 0x28C, 0x8U);
   RegWrite32 (Uart + 0x294, 0xA0U);
   RegWrite32 (Uart + 0x2A4, 0x0U);
@@ -758,13 +762,48 @@ PadUpdateStatus (
   }
 }
 
+STATIC BOOLEAN
+PollLevelButton (
+  IN OUT LEVEL_BTN *Btn,
+  IN BOOLEAN        Held,
+  IN INPUT          Key,
+  IN UINT64         Now,
+  IN UINT64         DebounceMs,
+  OUT INPUT        *Out
+);
+
+STATIC VOID
+EmitGamepadButtons (
+  IN OUT INPUT_KEYS   *Keys,
+  IN UINT64            Now,
+  IN OUT INPUT_EVENTS *Out
+)
+{
+  STATIC CONST INPUT PadMap[4] = {INPUT_UP, INPUT_DOWN, INPUT_LEFT,
+                                  INPUT_RIGHT};
+  INPUT              Decoded;
+
+  for (UINTN Index = 0; Index < 4; Index++) {
+    if (PollLevelButton (
+          &Keys->PadBtn[Index], Keys->PadLiveHeld[Index], PadMap[Index], Now, 0,
+          &Decoded
+        )) {
+      (VOID)VecPush (Out, Decoded);
+    }
+  }
+}
+
 STATIC VOID
 GamepadParseRx (
-  IN OUT INPUT_KEYS *Keys,
-  OUT BOOLEAN       *SawVersion
+  IN OUT INPUT_KEYS   *Keys,
+  IN UINT64            Now,
+  OUT BOOLEAN         *SawVersion,
+  OUT BOOLEAN         *SawStatus,
+  IN OUT INPUT_EVENTS *Out
 )
 {
   *SawVersion = FALSE;
+  *SawStatus  = FALSE;
   while (Keys->PadRxLen >= 9) {
     UINT16 PayloadLen;
     UINTN  FrameLen;
@@ -797,6 +836,8 @@ GamepadParseRx (
     } else if (Keys->PadRxBuf[5] == 0x02) {
       Keys->PadActive = TRUE;
       PadUpdateStatus (Keys, Keys->PadRxBuf, PayloadLen);
+      EmitGamepadButtons (Keys, Now, Out);
+      *SawStatus = TRUE;
     }
     PadDropRxBytes (Keys, FrameLen);
   }
@@ -804,9 +845,9 @@ GamepadParseRx (
 
 STATIC VOID
 PollGamepad (
-  IN OUT INPUT_KEYS *Keys,
-  IN UINT64          Now,
-  OUT BOOLEAN        Held[4]
+  IN OUT INPUT_KEYS   *Keys,
+  IN UINT64            Now,
+  IN OUT INPUT_EVENTS *Out
 )
 {
   STATIC CONST UINT8 Cmd0701[]  = {0x07, 0x01};
@@ -815,10 +856,7 @@ PollGamepad (
   STATIC CONST UINT8 CmdPar[]   = {0x05, 0x01, 0x00, 0x00, 0x00,
                                    0x28, 0x00, 0x00, 0x00, 0x07};
   BOOLEAN            SawVersion = FALSE;
-
-  for (UINTN Index = 0; Index < 4; Index++) {
-    Held[Index] = FALSE;
-  }
+  BOOLEAN            SawStatus  = FALSE;
 
   if (!Keys->PadConfigured) {
     DT_GAMEPAD DefaultPad;
@@ -854,19 +892,10 @@ PollGamepad (
     return;
   }
 
-  // If a synchronous command (such as scanning filesystems in FillEntries)
-  // blocked the main loop for > 500 ms, the 64-byte hardware RX FIFO may have
-  // filled and truncated a status frame. Drain and discard stale bytes so the
-  // next fresh MCU status frame parses cleanly without re-triggering.
-  if (Keys->PadActive && Keys->PadLastPollMs != 0 &&
-      Now > Keys->PadLastPollMs && Now - Keys->PadLastPollMs > 500) {
-    GeniUartDrainRx (Keys);
-    Keys->PadRxLen = 0;
-  }
   Keys->PadLastPollMs = Now;
 
   GeniUartDrainRx (Keys);
-  GamepadParseRx (Keys, &SawVersion);
+  GamepadParseRx (Keys, Now, &SawVersion, &SawStatus, Out);
 
   switch (Keys->PadStep) {
   case 1:
@@ -941,10 +970,8 @@ PollGamepad (
     break;
   }
 
-  if (Keys->PadActive) {
-    for (UINTN Index = 0; Index < 4; Index++) {
-      Held[Index] = Keys->PadLiveHeld[Index];
-    }
+  if (Keys->PadActive && !SawStatus) {
+    EmitGamepadButtons (Keys, Now, Out);
   }
 }
 
@@ -1162,13 +1189,10 @@ InputKeysPoll (
   IN OUT INPUT_EVENTS *Out
 )
 {
-  STATIC CONST INPUT HwMap[3]  = {INPUT_UP, INPUT_DOWN, INPUT_SELECT};
-  STATIC CONST INPUT PadMap[4] = {INPUT_UP, INPUT_DOWN, INPUT_LEFT,
-                                  INPUT_RIGHT};
+  STATIC CONST INPUT HwMap[3] = {INPUT_UP, INPUT_DOWN, INPUT_SELECT};
   INPUT              Key;
   INPUT              Decoded;
   BOOLEAN            Hw[3];
-  BOOLEAN            Pad[4];
   BOOLEAN            AnyConIn = FALSE;
 
   PollHwButtons (Hw);
@@ -1190,12 +1214,5 @@ InputKeysPoll (
       (VOID)VecPush (Out, Decoded);
     }
   }
-  PollGamepad (Keys, Now, Pad);
-  for (UINTN Index = 0; Index < 4; Index++) {
-    if (PollLevelButton (
-          &Keys->PadBtn[Index], Pad[Index], PadMap[Index], Now, 0, &Decoded
-        )) {
-      (VOID)VecPush (Out, Decoded);
-    }
-  }
+  PollGamepad (Keys, Now, Out);
 }

@@ -68,15 +68,51 @@ AppInit (
   LangSet (Settings->Language);
 }
 
+// Keeps the menu viewport anchored to the same top row when dynamic rows
+// above A->Menu.Scroll (such as ITEM_ENTRIES) appear or disappear.
+STATIC VOID
+AnchorMenuScroll (
+  IN OUT APP       *A,
+  IN CONST ROW     *OldRows,
+  IN UINTN          OldCount
+)
+{
+  ROW   NewRows[MAX_ROWS];
+  UINTN NewCount;
+  ROW   Anchor;
+
+  if (A->Menu.Scroll == 0 || A->Menu.Scroll >= OldCount) {
+    return;
+  }
+  Anchor   = OldRows[A->Menu.Scroll];
+  NewCount = AppRows (A, NewRows);
+  for (UINTN Index = 0; Index < NewCount; Index++) {
+    if (Anchor.Header != NULL) {
+      if (NewRows[Index].Header == Anchor.Header) {
+        A->Menu.Scroll = Index;
+        return;
+      }
+    } else if (NewRows[Index].Header == NULL &&
+               NewRows[Index].Item == Anchor.Item) {
+      A->Menu.Scroll = Index;
+      return;
+    }
+  }
+}
+
 VOID
 AppSetSettings (
   IN OUT APP        *A,
   IN CONST SETTINGS *Settings
 )
 {
+  ROW   OldRows[MAX_ROWS];
+  UINTN OldCount = AppRows (A, OldRows);
+
   A->Settings = *Settings;
   A->Dirty    = TRUE;
   LangSet (Settings->Language);
+  AnchorMenuScroll (A, OldRows, OldCount);
 }
 
 VOID
@@ -85,8 +121,12 @@ AppSetCaps (
   IN CONST SETTINGS_CAPS *Caps
 )
 {
+  ROW   OldRows[MAX_ROWS];
+  UINTN OldCount = AppRows (A, OldRows);
+
   A->Caps  = *Caps;
   A->Dirty = TRUE;
+  AnchorMenuScroll (A, OldRows, OldCount);
 }
 
 VOID
@@ -144,6 +184,9 @@ AppSetEntries (
   IN UINTN             Count
 )
 {
+  ROW   OldRows[MAX_ROWS];
+  UINTN OldCount = AppRows (A, OldRows);
+
   if (Count > MAX_ENTRIES) {
     Count = MAX_ENTRIES;
   }
@@ -153,6 +196,7 @@ AppSetEntries (
   A->EntryCount = Count;
   A->EntryList  = (LIST_STATE){0};
   A->Dirty      = TRUE;
+  AnchorMenuScroll (A, OldRows, OldCount);
 }
 
 UINT16
@@ -814,11 +858,12 @@ AppItemView (
 
 // Input
 
-// What Select does on a menu item.
+// What Select (Dir >= 0) or Left (Dir < 0) does on a menu item.
 STATIC COMMAND
 Activate (
   IN OUT APP *A,
-  IN ITEM     Item
+  IN ITEM     Item,
+  IN INTN     Dir
 )
 {
   SETTINGS    *Settings    = &A->Settings;
@@ -843,7 +888,11 @@ Activate (
     A->ConfirmYes = FALSE;
     return None ();
   case ITEM_LANGUAGE:
-    SettingsNextLanguage (Settings);
+    if (Dir < 0) {
+      SettingsPrevLanguage (Settings);
+    } else {
+      SettingsNextLanguage (Settings);
+    }
     LangSet (Settings->Language);
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_BOOT_MODE:
@@ -861,19 +910,31 @@ Activate (
     Settings->AltVolumeUp = !Settings->AltVolumeUp;
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_BOOT_SOURCE:
-    SettingsNextBootSource (Settings, &A->Caps);
+    if (Dir < 0) {
+      SettingsPrevBootSource (Settings, &A->Caps);
+    } else {
+      SettingsNextBootSource (Settings, &A->Caps);
+    }
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_CHARGING:
     Settings->OffmodeCharging = !Settings->OffmodeCharging;
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_ROTATION:
-    SettingsNextRotation (Settings);
+    if (Dir < 0) {
+      SettingsPrevRotation (Settings);
+    } else {
+      SettingsNextRotation (Settings);
+    }
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_CUSTOM_LOGO:
     Settings->CustomLogo = !Settings->CustomLogo;
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_TIMEOUT:
-    SettingsNextTimeout (Settings);
+    if (Dir < 0) {
+      SettingsPrevTimeout (Settings);
+    } else {
+      SettingsNextTimeout (Settings);
+    }
     return Command (COMMAND_SAVE_SETTINGS, 0);
   case ITEM_MODEL:
     A->Screen = SCREEN_SCANNING;
@@ -914,6 +975,8 @@ MenuInput (
   IN INPUT    Input
 )
 {
+  ROW   OldRows[MAX_ROWS];
+  UINTN OldCount = AppRows (A, OldRows);
   ITEM  Items[MAX_ROWS];
   UINTN Count   = MenuItems (A, Items);
   UINTN Focused = 0;
@@ -937,7 +1000,9 @@ MenuInput (
     ITEM_VIEW View;
     AppItemView (A, Item, &View);
     if (View.Trailing == TRAILING_CYCLE) {
-      return Activate (A, Item);
+      COMMAND Cmd = Activate (A, Item, Input == INPUT_LEFT ? -1 : 1);
+      AnchorMenuScroll (A, OldRows, OldCount);
+      return Cmd;
     }
     // D-Pad Right may open non-destructive sub-screens (Boot entries, Device
     // model, Device info, Log), while Start, Restart bootloader, Recovery,
@@ -946,14 +1011,17 @@ MenuInput (
     if (Input == INPUT_RIGHT &&
         (Item == ITEM_ENTRIES || Item == ITEM_MODEL ||
          Item == ITEM_DEVICE_INFO || Item == ITEM_LOG)) {
-      return Activate (A, Item);
+      return Activate (A, Item, 1);
     }
     return None ();
   }
   case INPUT_BACK:
     return None ();
-  case INPUT_SELECT:
-    return Activate (A, Items[Focused]);
+  case INPUT_SELECT: {
+    COMMAND Cmd = Activate (A, Items[Focused], 1);
+    AnchorMenuScroll (A, OldRows, OldCount);
+    return Cmd;
+  }
   }
   return None ();
 }

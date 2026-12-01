@@ -396,11 +396,6 @@ Run (
   }
   SerialLog ("starting %s", What);
   HostCheckpoint (Host, "starting an image");
-#ifndef OABL_DEBUG
-  if (gST->ConOut) {
-    gST->ConOut->ClearScreen (gST->ConOut);
-  }
-#endif
   Status = gBS->StartImage (Image, &ExitSize, &ExitData);
   // The caller of StartImage frees the exit data.
   if (ExitData) {
