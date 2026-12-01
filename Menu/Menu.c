@@ -1763,7 +1763,7 @@ MenuRun (
       AppOnBootResult (&mApp, Ok, Error, Detail);
     }
   }
-  if (StartModels || CameBack == MENU_START_RESULT_NO_MODEL) {
+  if (StartModels || M.CameBack == MENU_START_RESULT_NO_MODEL) {
     Pend (&Pending, AppOpenModels (&mApp));
   }
   Rotation = AppDesiredRotation (&mApp);
