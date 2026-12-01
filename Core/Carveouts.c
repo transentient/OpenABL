@@ -294,6 +294,7 @@ CarveoutsForChip (
     return &gCarveoutsSm8250;
   case 519:
   case 536:
+  case 600:
   case 601:
   case 603:
     return &gCarveoutsSm8550;

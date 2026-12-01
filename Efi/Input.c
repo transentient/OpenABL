@@ -314,9 +314,10 @@ GamepadClockOf (
     return TRUE;
   }
 
-  // SM8550 / QCS8550 QUPv3_2 SE7 (uart15 @ 0x0089C000, gpio74/75 func 2).
-  if ((Id == 601 || Id == 603 || Id == 519 || Id == 536 ||
-      TextStartsWith (Name, "SM8550") || TextStartsWith (Name, "QCS8550")) &&
+  // SM8550 / QCS8550 / QCM8550 QUPv3_2 SE7 (uart15 @ 0x0089C000, gpio74/75 func 2).
+  if ((Id == 600 || Id == 601 || Id == 603 || Id == 519 || Id == 536 ||
+       TextStartsWith (Name, "SM8550") || TextStartsWith (Name, "QCS8550") ||
+       TextStartsWith (Name, "QCM8550")) &&
       Pad->UartBase == 0x0089C000ULL && Pad->TxGpio == 74 &&
       Pad->RxGpio == 75) {
     *Out = (PAD_CLOCK){
@@ -373,6 +374,23 @@ DefaultGamepadForChip (OUT DT_GAMEPAD *Out)
       .VddGpio       = 83,
       .BootGpio      = DT_NO_GPIO,
       .EnGpio        = 85,
+      .RstGpio       = DT_NO_GPIO,
+      .IsRetroid8250 = FALSE,
+    };
+    return TRUE;
+  }
+
+  // Retroid Pocket 6 / Nova & AYN Odin 2 family (SM8550 / QCS8550): QUPv3_2 SE7 uart15 @ 0x0089C000.
+  if (Id == 600 || Id == 601 || Id == 603 || Id == 519 || Id == 536 ||
+      TextStartsWith (Name, "SM8550") || TextStartsWith (Name, "QCS8550") ||
+      TextStartsWith (Name, "QCM8550")) {
+    *Out = (DT_GAMEPAD){
+      .UartBase      = 0x0089C000ULL,
+      .TxGpio        = 74,
+      .RxGpio        = 75,
+      .VddGpio       = 99,
+      .BootGpio      = DT_NO_GPIO,
+      .EnGpio        = 12,
       .RstGpio       = DT_NO_GPIO,
       .IsRetroid8250 = FALSE,
     };

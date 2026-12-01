@@ -40,6 +40,7 @@ UsbHostBoardOf (
   case 700:
   case 519:
   case 536:
+  case 600:
   case 601:
   case 603:
   case 682:

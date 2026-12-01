@@ -1095,13 +1095,17 @@ ModelsInput (
       return Command (COMMAND_SAVE_SETTINGS, 0);
     }
     if (Focus <= A->ModelCount) {
-      CONST MODEL *Model = &A->Models[Focus - 1];
-      CONST CHAR8 *Arg   = Model->Name;
+      CONST MODEL *Model    = &A->Models[Focus - 1];
+      CONST CHAR8 *Arg      = Model->Name;
+      BOOLEAN      WasEmpty = (A->Settings.Model[0] == 0);
       CHAR8        Message[160];
 
       AsciiStrCopy (A->Settings.Model, sizeof (A->Settings.Model), Model->Name);
       A->Settings.ModelRotation = Model->Rotation;
       LeaveModels (A);
+      if (WasEmpty) {
+        A->FocusItem = ITEM_START;
+      }
       LangFill (Message, sizeof (Message), gStrings->ToastModelSet, &Arg, 1);
       ShowToast (A, Message);
       return Command (COMMAND_SAVE_SETTINGS, 0);

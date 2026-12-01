@@ -11,6 +11,25 @@
 
 #include "Base/Memory.h"
 #include "Efi/Handover.h"
+#include "Efi/Qcom.h"
+
+STATIC BOOLEAN
+IsSm8250Display (VOID)
+{
+  STATIC BOOLEAN Checked = FALSE;
+  STATIC BOOLEAN Match   = FALSE;
+
+  if (!Checked) {
+    QCOM_CHIP Chip;
+    Checked = TRUE;
+    if (QcomChip (&Chip)) {
+      UINT32    Id   = EFI_ERROR (Chip.Id.Status) ? 0 : Chip.Id.Value;
+      OABL_TEXT Name = TextTrim (TextOf (Chip.Name));
+      Match          = (Id == 356 || TextStartsWith (Name, "SM8250"));
+    }
+  }
+  return Match;
+}
 
 // GET_PROTOCOL leaves the console driver bound to the GOP. We only call Blt
 // and read the mode.
@@ -149,7 +168,7 @@ DisplayFreezeScanout (VOID)
   UINT32 PpVsyncCfg;
   UINTN  FbSize = 1080U * 1920U * 4U;
 
-  if (mSm8250Frozen) {
+  if (mSm8250Frozen || !IsSm8250Display ()) {
     return;
   }
   // Match SM8250 Command-Mode DSI0 (DSI_0_CTRL ENABLE | CMD_MODE_EN = 0x5)
@@ -258,7 +277,8 @@ DisplayBlit (
     return;
   }
 #if defined(__aarch64__)
-  if (!mSm8250Frozen && Info->HorizontalResolution == 1080 &&
+  if (!mSm8250Frozen && IsSm8250Display () &&
+      Info->HorizontalResolution == 1080 &&
       Info->VerticalResolution == 1920 &&
       (*(volatile CONST UINT32 *)(UINTN)0x0AE94004ULL & 0x1U) != 0U &&
       (*(volatile CONST UINT32 *)(UINTN)0x0AE05014ULL & 0xFE000000U) ==

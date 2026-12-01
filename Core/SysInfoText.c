@@ -97,6 +97,8 @@ SysInfoSocName (IN UINT32 ChipId)
   case 519:
   case 536:
     return "Snapdragon 8 Gen 2";
+  case 600:
+    return "Dragonwing QCM8550";
   case 601:
     return "Snapdragon G3x Gen 2";
   case 603:
