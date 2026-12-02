@@ -1847,10 +1847,8 @@ MenuRun (
       }
       continue;
     }
-    // Give idle time to fastboot. The ABL serves one USB event per poll,
-    // and a download needs polls back to back.
-    Until = HadInput ? 0 : ClockNowMs () + 2;
-    for (;;) {
+    // Poll fastboot without blocking input for multiple milliseconds.
+    for (UINTN PollIdx = 0; PollIdx < (HadInput ? 1U : 8U); PollIdx++) {
       Status = MenuHostPoll (&M.Host);
       if (Status != EFI_SUCCESS) {
         if (SavePending) {
@@ -1862,9 +1860,7 @@ MenuRun (
         ViewDone ();
         return (MENU_END){MENU_END_LEFT, Status};
       }
-      if (ClockNowMs () >= Until) {
-        break;
-      }
     }
+    (VOID)Until;
   }
 }

@@ -796,9 +796,9 @@ GamepadTimerDrainCb (
   GeniUartDrainRx (Keys);
 }
 
-#define BTN_RELEASE_DEBOUNCE_MS 25ULL
-#define PAD_REPEAT_DELAY_MS     450ULL
-#define PAD_MIN_REPEAT_FRAMES   16U
+#define BTN_RELEASE_DEBOUNCE_MS 18ULL
+#define PAD_REPEAT_DELAY_MS     380ULL
+#define PAD_MIN_REPEAT_FRAMES   10U
 #define PAD_MIN_RELEASE_FRAMES  2U
 
 STATIC BOOLEAN
@@ -891,11 +891,13 @@ PollGamepad (
   IN OUT INPUT_EVENTS *Out
 )
 {
-  STATIC CONST UINT8 Cmd0701[]  = {0x07, 0x01};
-  STATIC CONST UINT8 Cmd06[]    = {0x06};
-  STATIC CONST UINT8 CmdVer[]   = {0x02};
-  STATIC CONST UINT8 CmdPar[]   = {0x05, 0x01, 0x00, 0x00, 0x00,
-                                   0x28, 0x00, 0x00, 0x00, 0x07};
+  STATIC CONST UINT8 Cmd0701[]       = {0x07, 0x01};
+  STATIC CONST UINT8 Cmd06[]         = {0x06};
+  STATIC CONST UINT8 CmdVer[]        = {0x02};
+  STATIC CONST UINT8 CmdPar8250[]    = {0x05, 0x01, 0x00, 0x00, 0x00,
+                                        0x28, 0x00, 0x00, 0x00, 0x07};
+  STATIC CONST UINT8 CmdParRsinput[] = {0x05, 0x01, 0x00, 0x00, 0x00,
+                                        0x0A, 0x00, 0x00, 0x00, 0x02};
   BOOLEAN            SawVersion = FALSE;
   BOOLEAN            SawStatus  = FALSE;
   EFI_TPL            OldTpl;
@@ -930,7 +932,7 @@ PollGamepad (
           EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, GamepadTimerDrainCb,
           Keys, &TimerEvent
         ))) {
-      if (!EFI_ERROR (gBS->SetTimer (TimerEvent, TimerPeriodic, 40000ULL))) {
+      if (!EFI_ERROR (gBS->SetTimer (TimerEvent, TimerPeriodic, 20000ULL))) {
         Keys->PadTimerEvent = TimerEvent;
       } else {
         (VOID)gBS->CloseEvent (TimerEvent);
@@ -988,7 +990,7 @@ PollGamepad (
     break;
   case 3:
     if (SawVersion || Keys->PadActive || Now >= Keys->PadNextMs) {
-      PadSendCmd (Keys, 0x01, CmdPar, sizeof (CmdPar));
+      PadSendCmd (Keys, 0x01, CmdParRsinput, sizeof (CmdParRsinput));
       Keys->PadActive = TRUE;
       Keys->PadStep   = 20;
     }
@@ -1016,7 +1018,7 @@ PollGamepad (
     break;
   case 13:
     if (Now >= Keys->PadNextMs) {
-      PadSendCmd (Keys, 0x01, CmdPar, sizeof (CmdPar));
+      PadSendCmd (Keys, 0x01, CmdPar8250, sizeof (CmdPar8250));
       Keys->PadStep   = 14;
       Keys->PadNextMs = Now + 100;
     }

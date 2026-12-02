@@ -31,6 +31,28 @@ IsSm8250Display (VOID)
   return Match;
 }
 
+STATIC BOOLEAN
+IsSm8550Display (VOID)
+{
+  STATIC BOOLEAN Checked = FALSE;
+  STATIC BOOLEAN Match   = FALSE;
+
+  if (!Checked) {
+    QCOM_CHIP Chip;
+    Checked = TRUE;
+    if (QcomChip (&Chip)) {
+      UINT32    Id   = EFI_ERROR (Chip.Id.Status) ? 0 : Chip.Id.Value;
+      OABL_TEXT Name = TextTrim (TextOf (Chip.Name));
+      Match          = (Id == 519 || Id == 536 || Id == 600 || Id == 601 ||
+                        Id == 603 ||
+                        TextStartsWith (Name, "SM8550") ||
+                        TextStartsWith (Name, "QCS8550") ||
+                        TextStartsWith (Name, "QCM8550"));
+    }
+  }
+  return Match;
+}
+
 // GET_PROTOCOL leaves the console driver bound to the GOP. We only call Blt
 // and read the mode.
 STATIC EFI_STATUS
@@ -137,6 +159,34 @@ STATIC UINT32 *mSm8250ShadowFb = NULL;
 STATIC BOOLEAN mSm8250TearInit = FALSE;
 STATIC BOOLEAN mSm8250Frozen   = FALSE;
 
+STATIC UINT32 *mSm8550ShadowFb     = NULL;
+STATIC BOOLEAN mSm8550ProbeDone    = FALSE;
+STATIC BOOLEAN mSm8550PipeOk       = FALSE;
+STATIC BOOLEAN mSm8550CanDoubleBuf = FALSE;
+STATIC BOOLEAN mSm8550Frozen       = FALSE;
+STATIC UINT64  mSm8550Base0        = 0;
+STATIC UINT64  mSm8550BankStep     = 0;
+STATIC UINTN   mSm8550FbSize       = 0;
+STATIC UINT64  mSm8550CtlBase      = 0;
+STATIC UINT64  mSm8550SsppBase     = 0;
+STATIC UINT32  mSm8550FlushBit     = 0;
+STATIC UINT64  mSm8550DirtyMask[2] = {0};
+
+STATIC inline UINT32
+DisplayRegRead32 (IN UINT64 Addr)
+{
+  return *(volatile CONST UINT32 *)(UINTN)Addr;
+}
+
+STATIC inline VOID
+DisplayRegWrite32 (
+  IN UINT64 Addr,
+  IN UINT32 Val
+)
+{
+  *(volatile UINT32 *)(UINTN)Addr = Val;
+}
+
 STATIC inline UINT32
 DisplayNowUs (VOID)
 {
@@ -167,6 +217,49 @@ DisplayFreezeScanout (VOID)
   UINT32 VsyncCfg;
   UINT32 PpVsyncCfg;
   UINTN  FbSize = 1080U * 1920U * 4U;
+
+  if (!mSm8550Frozen && IsSm8550Display () && mSm8550PipeOk) {
+    WaitStartUs = DisplayNowUs ();
+    while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
+           0U) {
+      if (DisplayNowUs () - WaitStartUs > 25000U) {
+        break;
+      }
+    }
+    CurSrc = DisplayRegRead32 (mSm8550SsppBase + 0x014ULL);
+    if (CurSrc != (UINT32)mSm8550Base0) {
+      if (mSm8550ShadowFb) {
+        gBS->CopyMem (
+          (VOID *)(UINTN)mSm8550Base0, mSm8550ShadowFb, mSm8550FbSize
+        );
+      } else {
+        gBS->CopyMem (
+          (VOID *)(UINTN)mSm8550Base0, (VOID *)(UINTN)CurSrc, mSm8550FbSize
+        );
+      }
+      FlushCacheRange (
+        (UINTN)mSm8550Base0, (UINTN)mSm8550Base0 + mSm8550FbSize
+      );
+      DisplayRegWrite32 (mSm8550SsppBase + 0x014ULL, (UINT32)mSm8550Base0);
+      __asm__ volatile ("dsb sy" : : : "memory");
+      DisplayRegWrite32 (mSm8550CtlBase + 0x018ULL, mSm8550FlushBit);
+      __asm__ volatile ("dsb sy" : : : "memory");
+      if ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U &&
+          (DisplayRegRead32 (0x0AE362B4ULL) & 0x80000000U) == 0U) {
+        DisplayRegWrite32 (mSm8550CtlBase + 0x01CULL, 1U);
+        __asm__ volatile ("dsb sy" : : : "memory");
+      }
+      WaitStartUs = DisplayNowUs ();
+      while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
+             0U) {
+        if (DisplayNowUs () - WaitStartUs > 25000U) {
+          break;
+        }
+      }
+    }
+    mSm8550Frozen = TRUE;
+    return;
+  }
 
   if (mSm8250Frozen || !IsSm8250Display ()) {
     return;
@@ -251,6 +344,11 @@ VOID
 DisplayUnfreezeScanout (VOID)
 {
 #if defined(__aarch64__)
+  if (mSm8550Frozen) {
+    mSm8550Frozen    = FALSE;
+    mSm8550ProbeDone = FALSE;
+    mSm8550PipeOk    = FALSE;
+  }
   if (!mSm8250Frozen) {
     return;
   }
@@ -428,6 +526,207 @@ DisplayBlit (
       }
     }
     return;
+  }
+
+  // SM8550 (DPU 9.0, MDP_BASE 0x0AE01000): hardware TE-synced double-buffered
+  // page-flipping across XBL's splash_region (0xB8000000, 43 MiB on RP6/Odin2)
+  // so scrolling never tears across active DSI scanout or stalls in Gop->Blt.
+  if (!mSm8550Frozen && IsSm8550Display () &&
+      Display->Gop->Mode->FrameBufferBase != 0 &&
+      Info->PixelFormat != PixelBltOnly &&
+      Info->VerticalResolution <= 2048U &&
+      (DisplayRegRead32 (0x0AE94004ULL) & 0x1U) != 0U) {
+    UINTN  Pitch      = (UINTN)Info->PixelsPerScanLine * 4U;
+    UINTN  FbSize     = (UINTN)Info->VerticalResolution * Pitch;
+    UINT32 NumStrips  = (Info->VerticalResolution + 31U) / 32U;
+    UINT64 AllStrips  = (NumStrips >= 64U) ? ~0ULL : ((1ULL << NumStrips) - 1ULL);
+
+    if (!mSm8550ProbeDone) {
+      STATIC CONST UINT32 VigFlush[4] = {1U << 0, 1U << 1, 1U << 2, 1U << 18};
+      STATIC CONST UINT32 DmaFlush[6] = {1U << 11, 1U << 12, 1U << 24,
+                                         1U << 25, 1U << 13, 1U << 14};
+      UINT64 RegionBase = 0;
+      UINT64 RegionLen  = 0;
+      UINT64 Base0      = Display->Gop->Mode->FrameBufferBase;
+      UINT64 BankStep   = ((UINT64)FbSize + 0xFFFFFULL) & ~(UINT64)0xFFFFFULL;
+
+      mSm8550ProbeDone = TRUE;
+      if ((Base0 & 0xFFFFFFFF00000000ULL) == 0ULL &&
+          HandoverDisplayRegion (&RegionBase, &RegionLen) &&
+          RegionBase <= Base0 && RegionBase + RegionLen >= Base0 + FbSize) {
+        UINT64 FoundSspp  = 0;
+        UINT32 FoundFlush = 0;
+        UINT64 FoundCtl   = 0;
+
+        for (UINTN Idx = 0; Idx < 4U && !FoundSspp; Idx++) {
+          UINT64 Sspp = 0x0AE05000ULL + (UINT64)Idx * 0x2000ULL;
+          if (DisplayRegRead32 (Sspp + 0x014ULL) == (UINT32)Base0 &&
+              (DisplayRegRead32 (Sspp + 0x038ULL) & 0x1U) == 0U) {
+            FoundSspp  = Sspp;
+            FoundFlush = VigFlush[Idx];
+          }
+        }
+        for (UINTN Idx = 0; Idx < 6U && !FoundSspp; Idx++) {
+          UINT64 Sspp = 0x0AE25000ULL + (UINT64)Idx * 0x2000ULL;
+          if (DisplayRegRead32 (Sspp + 0x014ULL) == (UINT32)Base0 &&
+              (DisplayRegRead32 (Sspp + 0x038ULL) & 0x1U) == 0U) {
+            FoundSspp  = Sspp;
+            FoundFlush = DmaFlush[Idx];
+          }
+        }
+
+        for (UINTN Idx = 0; Idx < 6U; Idx++) {
+          UINT64 Ctl = 0x0AE16000ULL + (UINT64)Idx * 0x1000ULL;
+          if ((DisplayRegRead32 (Ctl + 0x0F4ULL) & 0x2U) != 0U) {
+            FoundCtl = Ctl;
+            break;
+          }
+        }
+        if (!FoundCtl) {
+          for (UINTN Idx = 0; Idx < 6U; Idx++) {
+            UINT64 Ctl = 0x0AE16000ULL + (UINT64)Idx * 0x1000ULL;
+            if (DisplayRegRead32 (Ctl + 0x0FCULL) != 0U) {
+              FoundCtl = Ctl;
+              break;
+            }
+          }
+        }
+
+        if (FoundSspp && FoundCtl) {
+          if (!mSm8550ShadowFb) {
+            mSm8550ShadowFb = AllocatePool (FbSize);
+          }
+          if (mSm8550ShadowFb) {
+            gBS->CopyMem (mSm8550ShadowFb, (VOID *)(UINTN)Base0, FbSize);
+            mSm8550Base0        = Base0;
+            mSm8550BankStep     = BankStep;
+            mSm8550FbSize       = FbSize;
+            mSm8550CtlBase      = FoundCtl;
+            mSm8550SsppBase     = FoundSspp;
+            mSm8550FlushBit     = FoundFlush;
+            mSm8550CanDoubleBuf =
+              (RegionBase + RegionLen >= Base0 + BankStep + FbSize);
+            mSm8550DirtyMask[0] = AllStrips;
+            mSm8550DirtyMask[1] = AllStrips;
+            mSm8550PipeOk       = TRUE;
+
+            // Connect physical external TE on INTF_1 (0x0AE36000) for
+            // Command-Mode DSI0 panels (Retroid VTDR6130 / AYN).
+            if ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U) {
+              UINT32 VsyncCfg = DisplayRegRead32 (0x0AE36288ULL);
+              DisplayRegWrite32 (0x0AE36288ULL, VsyncCfg | 0x00100000U);
+              DisplayRegWrite32 (0x0AE36284ULL, 1U);
+              DisplayRegWrite32 (0x0AE360A8ULL, 1U);
+              __asm__ volatile ("dsb sy" : : : "memory");
+            }
+          }
+        }
+      }
+    }
+
+    if (mSm8550PipeOk && mSm8550ShadowFb && FbSize == mSm8550FbSize) {
+      UINT32 WaitStartUs = DisplayNowUs ();
+      UINTN  ScanoutIdx;
+      UINTN  NextIdx;
+      UINT32 FirstStrip = Y / 32U;
+      UINT32 LastStrip  = (Y + H - 1U) / 32U;
+      UINT64 BlitMask   =
+        ((LastStrip >= 63U) ? ~0ULL : ((2ULL << LastStrip) - 1ULL)) &
+        ~((1ULL << FirstStrip) - 1ULL);
+      UINT64 CopyMask;
+      UINT64 CleanMask;
+      UINT64 DstBase;
+      UINT8 *ShadowBytes = (UINT8 *)mSm8550ShadowFb;
+
+      while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
+             0U) {
+        if (DisplayNowUs () - WaitStartUs > 18000U) {
+          break;
+        }
+      }
+
+      ScanoutIdx =
+        (mSm8550CanDoubleBuf &&
+         DisplayRegRead32 (mSm8550SsppBase + 0x014ULL) >=
+           (UINT32)(mSm8550Base0 + mSm8550BankStep))
+          ? 1U
+          : 0U;
+      NextIdx  = mSm8550CanDoubleBuf ? (ScanoutIdx ^ 1U) : 0U;
+      CopyMask = mSm8550CanDoubleBuf ? mSm8550DirtyMask[NextIdx] : 0ULL;
+      if (X == 0 && Y == 0 && W == Info->HorizontalResolution &&
+          H == Info->VerticalResolution) {
+        CopyMask = 0ULL;
+      }
+      CleanMask = CopyMask | BlitMask;
+      DstBase   = mSm8550Base0 + (UINT64)NextIdx * mSm8550BankStep;
+
+      if (X == 0 && W == Info->HorizontalResolution &&
+          Stride == Info->PixelsPerScanLine) {
+        gBS->CopyMem (
+          ShadowBytes + (UINTN)Y * Pitch, (VOID *)Pixels, (UINTN)H * Pitch
+        );
+      } else {
+        for (UINT32 Row = 0; Row < H; Row++) {
+          gBS->CopyMem (
+            ShadowBytes + (UINTN)(Y + Row) * Pitch + (UINTN)X * 4U,
+            (VOID *)(Pixels + (UINTN)Row * Stride), (UINTN)W * 4U
+          );
+        }
+      }
+
+      for (UINT32 Strip = 0; Strip < NumStrips; Strip++) {
+        if ((CleanMask & (1ULL << Strip)) != 0ULL) {
+          UINTN  Offset   = (UINTN)Strip * 32U * Pitch;
+          UINT32 StripEnd = Strip + 1U;
+          UINTN  EndRow;
+          UINTN  CopyLen;
+
+          while (StripEnd < NumStrips && (CleanMask & (1ULL << StripEnd)) != 0ULL) {
+            StripEnd++;
+          }
+          EndRow = (UINTN)StripEnd * 32U;
+          if (EndRow > Info->VerticalResolution) {
+            EndRow = Info->VerticalResolution;
+          }
+          CopyLen = (EndRow - (UINTN)Strip * 32U) * Pitch;
+          gBS->CopyMem (
+            (VOID *)(UINTN)(DstBase + Offset), ShadowBytes + Offset, CopyLen
+          );
+          FlushCacheRange (
+            (UINTN)(DstBase + Offset), (UINTN)(DstBase + Offset + CopyLen)
+          );
+          Strip = StripEnd - 1U;
+        }
+      }
+
+      if (mSm8550CanDoubleBuf) {
+        mSm8550DirtyMask[ScanoutIdx] |= BlitMask;
+        mSm8550DirtyMask[NextIdx]     = 0ULL;
+      } else {
+        mSm8550DirtyMask[0] = 0ULL;
+      }
+
+      DisplayRegWrite32 (mSm8550SsppBase + 0x014ULL, (UINT32)DstBase);
+      __asm__ volatile ("dsb sy" : : : "memory");
+      DisplayRegWrite32 (mSm8550CtlBase + 0x018ULL, mSm8550FlushBit);
+      __asm__ volatile ("dsb sy" : : : "memory");
+      if ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U &&
+          (DisplayRegRead32 (0x0AE362B4ULL) & 0x80000000U) == 0U) {
+        DisplayRegWrite32 (mSm8550CtlBase + 0x01CULL, 1U);
+        __asm__ volatile ("dsb sy" : : : "memory");
+      }
+
+      if (!mSm8550CanDoubleBuf) {
+        WaitStartUs = DisplayNowUs ();
+        while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
+               0U) {
+          if (DisplayNowUs () - WaitStartUs > 18000U) {
+            break;
+          }
+        }
+      }
+      return;
+    }
   }
 #endif
   // A BltPixel is {blue, green, red, reserved}, which is a little-endian
