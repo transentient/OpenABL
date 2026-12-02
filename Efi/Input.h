@@ -24,6 +24,8 @@
 typedef struct _LEVEL_BTN {
   BOOLEAN HeldAtStart;
   BOOLEAN PrevHeld;
+  UINT32  HeldFrames;
+  UINT32  ReleaseFrames;
   UINT64  HoldStartMs;
   UINT64  LastEmitMs;
   UINT64  ReleaseMs;
@@ -39,13 +41,14 @@ typedef struct _INPUT_KEYS {
   BOOLEAN    PadLiveHeld[4];
   BOOLEAN    PadInitDone;
   BOOLEAN    PadActive;
+  VOID      *PadTimerEvent;
   UINT8      PadStep;
   UINT8      PadAttempts;
   UINT8      PadSeq;
   UINT64     PadNextMs;
   UINT64     PadLastPollMs;
   UINTN      PadRxLen;
-  UINT8      PadRxBuf[256];
+  UINT8      PadRxBuf[512];
 } INPUT_KEYS;
 
 typedef struct _INPUT_EVENTS OABL_VEC (INPUT) INPUT_EVENTS;

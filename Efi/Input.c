@@ -780,6 +780,27 @@ PadUpdateStatus (
   }
 }
 
+STATIC VOID EFIAPI
+GamepadTimerDrainCb (
+  IN EFI_EVENT Event,
+  IN VOID     *Context
+)
+{
+  INPUT_KEYS *Keys = Context;
+
+  (VOID)Event;
+  if (!Keys || !Keys->PadInitDone || Keys->PadStep == 99 ||
+      !Keys->PadConfig.UartBase) {
+    return;
+  }
+  GeniUartDrainRx (Keys);
+}
+
+#define BTN_RELEASE_DEBOUNCE_MS 25ULL
+#define PAD_REPEAT_DELAY_MS     450ULL
+#define PAD_MIN_REPEAT_FRAMES   16U
+#define PAD_MIN_RELEASE_FRAMES  2U
+
 STATIC BOOLEAN
 PollLevelButton (
   IN OUT LEVEL_BTN *Btn,
@@ -787,6 +808,7 @@ PollLevelButton (
   IN INPUT          Key,
   IN UINT64         Now,
   IN UINT64         DebounceMs,
+  IN BOOLEAN        IsPadFrame,
   OUT INPUT        *Out
 );
 
@@ -794,6 +816,7 @@ STATIC VOID
 EmitGamepadButtons (
   IN OUT INPUT_KEYS   *Keys,
   IN UINT64            Now,
+  IN BOOLEAN           IsPadFrame,
   IN OUT INPUT_EVENTS *Out
 )
 {
@@ -803,8 +826,8 @@ EmitGamepadButtons (
 
   for (UINTN Index = 0; Index < 4; Index++) {
     if (PollLevelButton (
-          &Keys->PadBtn[Index], Keys->PadLiveHeld[Index], PadMap[Index], Now, 0,
-          &Decoded
+          &Keys->PadBtn[Index], Keys->PadLiveHeld[Index], PadMap[Index], Now,
+          BTN_RELEASE_DEBOUNCE_MS, IsPadFrame, &Decoded
         )) {
       (VOID)VecPush (Out, Decoded);
     }
@@ -854,7 +877,7 @@ GamepadParseRx (
     } else if (Keys->PadRxBuf[5] == 0x02) {
       Keys->PadActive = TRUE;
       PadUpdateStatus (Keys, Keys->PadRxBuf, PayloadLen);
-      EmitGamepadButtons (Keys, Now, Out);
+      EmitGamepadButtons (Keys, Now, TRUE, Out);
       *SawStatus = TRUE;
     }
     PadDropRxBytes (Keys, FrameLen);
@@ -875,6 +898,7 @@ PollGamepad (
                                    0x28, 0x00, 0x00, 0x00, 0x07};
   BOOLEAN            SawVersion = FALSE;
   BOOLEAN            SawStatus  = FALSE;
+  EFI_TPL            OldTpl;
 
   if (!Keys->PadConfigured) {
     DT_GAMEPAD DefaultPad;
@@ -888,6 +912,7 @@ PollGamepad (
 
   if (!Keys->PadInitDone) {
     PAD_CLOCK Clock;
+    EFI_EVENT TimerEvent = NULL;
 
     InitHwButtons ();
     Keys->PadInitDone = TRUE;
@@ -895,6 +920,21 @@ PollGamepad (
         !GeniUartInit (&Keys->PadConfig, &Clock)) {
       Keys->PadStep = 99;
       return;
+    }
+    // Drain the 16-word QUPv3 GENI RX FIFO at TPL_CALLBACK every 4 ms so slow
+    // rotated Gop->Blt UI redraws and BlockIo reads on SM8550/SM8750 never
+    // overflow the hardware UART FIFO and skip/corrupt D-Pad press or release
+    // packets.
+    if (gBS &&
+        !EFI_ERROR (gBS->CreateEvent (
+          EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, GamepadTimerDrainCb,
+          Keys, &TimerEvent
+        ))) {
+      if (!EFI_ERROR (gBS->SetTimer (TimerEvent, TimerPeriodic, 40000ULL))) {
+        Keys->PadTimerEvent = TimerEvent;
+      } else {
+        (VOID)gBS->CloseEvent (TimerEvent);
+      }
     }
     PadGpioOut (Keys->PadConfig.VddGpio, TLMM_GPIO_HIGH);
     PadGpioOut (Keys->PadConfig.BootGpio, TLMM_GPIO_LOW);
@@ -912,23 +952,35 @@ PollGamepad (
 
   Keys->PadLastPollMs = Now;
 
+  OldTpl = gBS ? gBS->RaiseTPL (TPL_CALLBACK) : 0;
   GeniUartDrainRx (Keys);
   GamepadParseRx (Keys, Now, &SawVersion, &SawStatus, Out);
+  if (gBS) {
+    gBS->RestoreTPL (OldTpl);
+  }
 
   switch (Keys->PadStep) {
   case 1:
     if (Now >= Keys->PadNextMs) {
+      OldTpl = gBS ? gBS->RaiseTPL (TPL_CALLBACK) : 0;
       PadGpioOut (Keys->PadConfig.EnGpio, TLMM_GPIO_HIGH);
       PadGpioOut (Keys->PadConfig.RstGpio, TLMM_GPIO_HIGH);
       Keys->PadRxLen  = 0;
       Keys->PadSeq    = 0;
       Keys->PadStep   = Keys->PadConfig.IsRetroid8250 ? 10 : 2;
       Keys->PadNextMs = Now + (Keys->PadConfig.IsRetroid8250 ? 150 : 200);
+      if (gBS) {
+        gBS->RestoreTPL (OldTpl);
+      }
     }
     break;
   case 2:
     if (Now >= Keys->PadNextMs) {
+      OldTpl         = gBS ? gBS->RaiseTPL (TPL_CALLBACK) : 0;
       Keys->PadRxLen = 0;
+      if (gBS) {
+        gBS->RestoreTPL (OldTpl);
+      }
       PadSendCmd (Keys, 0x01, CmdVer, sizeof (CmdVer));
       Keys->PadStep   = 3;
       Keys->PadNextMs = Now + 80;
@@ -988,14 +1040,23 @@ PollGamepad (
     break;
   }
 
+  // Only advance release debounce timers on idle polls; never fire synthetic
+  // key-repeats without a fresh MCU status packet.
   if (Keys->PadActive && !SawStatus) {
-    EmitGamepadButtons (Keys, Now, Out);
+    EmitGamepadButtons (Keys, Now, FALSE, Out);
   }
 }
 
 VOID
 InputKeysClose (IN OUT INPUT_KEYS *Keys)
 {
+  if (Keys->PadTimerEvent) {
+    if (gBS) {
+      (VOID)gBS->SetTimer ((EFI_EVENT)Keys->PadTimerEvent, TimerCancel, 0);
+      (VOID)gBS->CloseEvent ((EFI_EVENT)Keys->PadTimerEvent);
+    }
+    Keys->PadTimerEvent = NULL;
+  }
   if (!Keys->PadInitDone || Keys->PadStep == 99 || !Keys->PadConfig.UartBase) {
     return;
   }
@@ -1109,8 +1170,6 @@ ReadKey (OUT INPUT *Out)
   }
 }
 
-#define BTN_RELEASE_DEBOUNCE_MS 20ULL
-
 STATIC BOOLEAN
 PollLevelButton (
   IN OUT LEVEL_BTN *Btn,
@@ -1118,6 +1177,7 @@ PollLevelButton (
   IN INPUT          Key,
   IN UINT64         Now,
   IN UINT64         DebounceMs,
+  IN BOOLEAN        IsPadFrame,
   OUT INPUT        *Out
 )
 {
@@ -1125,51 +1185,80 @@ PollLevelButton (
 
   if (Btn->HeldAtStart) {
     if (!Held) {
-      if (DebounceMs == 0) {
-        Btn->HeldAtStart = FALSE;
-        Btn->PrevHeld    = FALSE;
-        Btn->ReleaseMs   = 0;
+      if (IsPadFrame) {
+        Btn->ReleaseFrames++;
+      }
+      if (DebounceMs == 0 ||
+          (IsPadFrame && Btn->ReleaseFrames >= PAD_MIN_RELEASE_FRAMES)) {
+        Btn->HeldAtStart   = FALSE;
+        Btn->PrevHeld      = FALSE;
+        Btn->HeldFrames    = 0;
+        Btn->ReleaseFrames = 0;
+        Btn->ReleaseMs     = 0;
       } else if (Btn->ReleaseMs == 0) {
         Btn->ReleaseMs = Tick;
       } else if (Tick - Btn->ReleaseMs >= DebounceMs) {
-        Btn->HeldAtStart = FALSE;
-        Btn->PrevHeld    = FALSE;
-        Btn->ReleaseMs   = 0;
+        Btn->HeldAtStart   = FALSE;
+        Btn->PrevHeld      = FALSE;
+        Btn->HeldFrames    = 0;
+        Btn->ReleaseFrames = 0;
+        Btn->ReleaseMs     = 0;
       }
     } else {
-      Btn->ReleaseMs = 0;
+      Btn->ReleaseFrames = 0;
+      Btn->ReleaseMs     = 0;
     }
     return FALSE;
   }
 
   if (Held) {
-    Btn->ReleaseMs = 0;
+    Btn->ReleaseFrames = 0;
+    Btn->ReleaseMs     = 0;
+    if (IsPadFrame) {
+      Btn->HeldFrames++;
+    }
     if (!Btn->PrevHeld) {
       Btn->PrevHeld    = TRUE;
+      Btn->HeldFrames  = IsPadFrame ? 1U : 0U;
       Btn->HoldStartMs = Tick;
       Btn->LastEmitMs  = Tick;
       *Out             = Key;
       return TRUE;
     }
     if ((Key == INPUT_UP || Key == INPUT_DOWN) &&
-        Tick - Btn->HoldStartMs >= KEY_REPEAT_DELAY_MS &&
+        (!IsPadFrame || Btn->HeldFrames >= PAD_MIN_REPEAT_FRAMES) &&
+        Tick - Btn->HoldStartMs >=
+          (IsPadFrame ? PAD_REPEAT_DELAY_MS : KEY_REPEAT_DELAY_MS) &&
         Tick - Btn->LastEmitMs >= KEY_REPEAT_EVERY_MS) {
-      Btn->LastEmitMs = Tick;
-      *Out            = Key;
-      return TRUE;
+      // On UART gamepads, only emit auto-repeats when driven by a fresh MCU
+      // status packet (IsPadFrame == TRUE), never on an idle poll across a UI
+      // redraw stall.
+      if (Btn->HeldFrames == 0 || IsPadFrame) {
+        Btn->LastEmitMs = Tick;
+        *Out            = Key;
+        return TRUE;
+      }
     }
     return FALSE;
   }
 
   if (Btn->PrevHeld) {
-    if (DebounceMs == 0) {
-      Btn->PrevHeld  = FALSE;
-      Btn->ReleaseMs = 0;
+    if (IsPadFrame) {
+      Btn->ReleaseFrames++;
+    }
+    if (DebounceMs == 0 ||
+        (IsPadFrame && Btn->ReleaseFrames >= PAD_MIN_RELEASE_FRAMES)) {
+      Btn->PrevHeld      = FALSE;
+      Btn->HeldFrames    = 0;
+      Btn->ReleaseFrames = 0;
+      Btn->ReleaseMs     = 0;
     } else if (Btn->ReleaseMs == 0) {
       Btn->ReleaseMs = Tick;
     } else if (Tick - Btn->ReleaseMs >= DebounceMs) {
-      Btn->PrevHeld  = FALSE;
-      Btn->ReleaseMs = 0;
+      Btn->PrevHeld      = FALSE;
+      Btn->HeldFrames    = 0;
+      Btn->ReleaseFrames = 0;
+      Btn->ReleaseMs     = 0;
     }
   }
   return FALSE;
@@ -1227,7 +1316,7 @@ InputKeysPoll (
   for (UINTN Index = 0; Index < 3; Index++) {
     if (PollLevelButton (
           &Keys->HwBtn[Index], Hw[Index], HwMap[Index], Now,
-          BTN_RELEASE_DEBOUNCE_MS, &Decoded
+          BTN_RELEASE_DEBOUNCE_MS, FALSE, &Decoded
         )) {
       (VOID)VecPush (Out, Decoded);
     }
