@@ -1428,7 +1428,9 @@ RunCommand (
       // Shut down as when the ABL asks the menu to leave.
       return TRUE;
     }
+    DisplayFreezeScanout ();
     Status = Act (M, OPENABL_MENU_ACTION_START);
+    DisplayUnfreezeScanout ();
 #ifdef OABL_STANDARD_BOOT
     // The restart didn't happen: don't leave the pick for a later Start.
     MenuVarPut (MENU_PICK_VAR, NULL, 0);
@@ -1499,13 +1501,17 @@ RunCommand (
     default:
       Action = OPENABL_MENU_ACTION_START;
     }
+    DisplayFreezeScanout ();
     if (Act (M, Action) != EFI_SUCCESS) {
+      DisplayUnfreezeScanout ();
       AppOnFailed (&mApp, gStrings->AblActionFailed);
     }
     break;
   }
   case COMMAND_POWER_OFF:
+    DisplayFreezeScanout ();
     if (Act (M, OPENABL_MENU_ACTION_POWER_OFF) != EFI_SUCCESS) {
+      DisplayUnfreezeScanout ();
       AppOnFailed (&mApp, gStrings->PowerOffFailed);
     }
     break;
@@ -1843,6 +1849,8 @@ MenuRun (
       if (RunCommand (&M, NextPending (&Pending))) {
         InputKeysClose (&mKeys);
         ViewDone ();
+        DisplayFreezeScanout ();
+        DisplayUnfreezeScanout ();
         return (MENU_END){MENU_END_START_HERE, EFI_ABORTED};
       }
       continue;
@@ -1858,6 +1866,8 @@ MenuRun (
         MenuLog ("the ABL asked to leave (%s)", MENU_STATUS (Status));
         InputKeysClose (&mKeys);
         ViewDone ();
+        DisplayFreezeScanout ();
+        DisplayUnfreezeScanout ();
         return (MENU_END){MENU_END_LEFT, Status};
       }
     }

@@ -759,7 +759,10 @@ FastbootPath (
   IN UINT8            CameBack
 )
 {
-  EFI_STATUS Status = MenuHostAction (Host, OPENABL_MENU_ACTION_FASTBOOT_START);
+  EFI_STATUS Status;
+
+  DisplayHandoverArm (MenuHostLogFn);
+  Status = MenuHostAction (Host, OPENABL_MENU_ACTION_FASTBOOT_START);
 
   if (Status != EFI_SUCCESS) {
     MenuLog ("fastboot didn't start (%s)", MENU_STATUS (Status));

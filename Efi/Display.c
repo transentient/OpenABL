@@ -159,18 +159,22 @@ STATIC UINT32 *mSm8250ShadowFb = NULL;
 STATIC BOOLEAN mSm8250TearInit = FALSE;
 STATIC BOOLEAN mSm8250Frozen   = FALSE;
 
-STATIC UINT32 *mSm8550ShadowFb     = NULL;
-STATIC BOOLEAN mSm8550ProbeDone    = FALSE;
-STATIC BOOLEAN mSm8550PipeOk       = FALSE;
-STATIC BOOLEAN mSm8550CanDoubleBuf = FALSE;
-STATIC BOOLEAN mSm8550Frozen       = FALSE;
-STATIC UINT64  mSm8550Base0        = 0;
-STATIC UINT64  mSm8550BankStep     = 0;
-STATIC UINTN   mSm8550FbSize       = 0;
-STATIC UINT64  mSm8550CtlBase      = 0;
-STATIC UINT64  mSm8550SsppBase     = 0;
-STATIC UINT32  mSm8550FlushBit     = 0;
-STATIC UINT64  mSm8550DirtyMask[2] = {0};
+STATIC UINT32 *mSm8550ShadowFb      = NULL;
+STATIC BOOLEAN mSm8550ProbeDone     = FALSE;
+STATIC BOOLEAN mSm8550PipeOk        = FALSE;
+STATIC BOOLEAN mSm8550CanDoubleBuf  = FALSE;
+STATIC BOOLEAN mSm8550Frozen        = FALSE;
+STATIC BOOLEAN mSm8550OrigDsiCmd    = FALSE;
+STATIC UINT32  mSm8550OrigVsyncCfg  = 0;
+STATIC UINT32  mSm8550OrigTearEn    = 0;
+STATIC UINT32  mSm8550OrigLineCntEn = 0;
+STATIC UINT64  mSm8550Base0         = 0;
+STATIC UINT64  mSm8550BankStep      = 0;
+STATIC UINTN   mSm8550FbSize        = 0;
+STATIC UINT64  mSm8550CtlBase       = 0;
+STATIC UINT64  mSm8550SsppBase      = 0;
+STATIC UINT32  mSm8550FlushBit      = 0;
+STATIC UINT64  mSm8550DirtyMask[2]  = {0};
 
 STATIC inline UINT32
 DisplayRegRead32 (IN UINT64 Addr)
@@ -206,6 +210,30 @@ FlushCacheRange (
   }
   __asm__ volatile ("dsb sy" : : : "memory");
 }
+
+STATIC VOID
+Sm8550WaitIdle (
+  IN UINT64 CtlBase,
+  IN UINT32 FlushBit
+)
+{
+  UINT32 WaitStartUs = DisplayNowUs ();
+
+  while ((DisplayRegRead32 (CtlBase + 0x018ULL) & FlushBit) != 0U ||
+         (DisplayRegRead32 (CtlBase + 0x01CULL) & 0x1U) != 0U) {
+    if (DisplayNowUs () - WaitStartUs > 25000U) {
+      break;
+    }
+  }
+  if ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U) {
+    WaitStartUs = DisplayNowUs ();
+    while ((DisplayRegRead32 (0x0AE94008ULL) & 0x17U) != 0U) {
+      if (DisplayNowUs () - WaitStartUs > 25000U) {
+        break;
+      }
+    }
+  }
+}
 #endif
 
 VOID
@@ -219,27 +247,24 @@ DisplayFreezeScanout (VOID)
   UINTN  FbSize = 1080U * 1920U * 4U;
 
   if (!mSm8550Frozen && IsSm8550Display () && mSm8550PipeOk) {
-    WaitStartUs = DisplayNowUs ();
-    while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
-           0U) {
-      if (DisplayNowUs () - WaitStartUs > 25000U) {
-        break;
-      }
-    }
+    Sm8550WaitIdle (mSm8550CtlBase, mSm8550FlushBit);
     CurSrc = DisplayRegRead32 (mSm8550SsppBase + 0x014ULL);
-    if (CurSrc != (UINT32)mSm8550Base0) {
-      if (mSm8550ShadowFb) {
-        gBS->CopyMem (
-          (VOID *)(UINTN)mSm8550Base0, mSm8550ShadowFb, mSm8550FbSize
-        );
-      } else {
-        gBS->CopyMem (
-          (VOID *)(UINTN)mSm8550Base0, (VOID *)(UINTN)CurSrc, mSm8550FbSize
-        );
-      }
+    if (mSm8550ShadowFb) {
+      gBS->CopyMem (
+        (VOID *)(UINTN)mSm8550Base0, mSm8550ShadowFb, mSm8550FbSize
+      );
       FlushCacheRange (
         (UINTN)mSm8550Base0, (UINTN)mSm8550Base0 + mSm8550FbSize
       );
+    } else if (CurSrc != (UINT32)mSm8550Base0) {
+      gBS->CopyMem (
+        (VOID *)(UINTN)mSm8550Base0, (VOID *)(UINTN)CurSrc, mSm8550FbSize
+      );
+      FlushCacheRange (
+        (UINTN)mSm8550Base0, (UINTN)mSm8550Base0 + mSm8550FbSize
+      );
+    }
+    if (CurSrc != (UINT32)mSm8550Base0) {
       DisplayRegWrite32 (mSm8550SsppBase + 0x014ULL, (UINT32)mSm8550Base0);
       __asm__ volatile ("dsb sy" : : : "memory");
       DisplayRegWrite32 (mSm8550CtlBase + 0x018ULL, mSm8550FlushBit);
@@ -249,14 +274,15 @@ DisplayFreezeScanout (VOID)
         DisplayRegWrite32 (mSm8550CtlBase + 0x01CULL, 1U);
         __asm__ volatile ("dsb sy" : : : "memory");
       }
-      WaitStartUs = DisplayNowUs ();
-      while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
-             0U) {
-        if (DisplayNowUs () - WaitStartUs > 25000U) {
-          break;
-        }
-      }
+      Sm8550WaitIdle (mSm8550CtlBase, mSm8550FlushBit);
     }
+    if (mSm8550OrigDsiCmd) {
+      DisplayRegWrite32 (0x0AE36288ULL, mSm8550OrigVsyncCfg);
+      DisplayRegWrite32 (0x0AE36284ULL, mSm8550OrigTearEn);
+      DisplayRegWrite32 (0x0AE360A8ULL, mSm8550OrigLineCntEn);
+      __asm__ volatile ("dsb sy" : : : "memory");
+    }
+    gBS->Stall (2000);
     mSm8550Frozen = TRUE;
     return;
   }
@@ -611,10 +637,17 @@ DisplayBlit (
             mSm8550PipeOk       = TRUE;
 
             // Connect physical external TE on INTF_1 (0x0AE36000) for
-            // Command-Mode DSI0 panels (Retroid VTDR6130 / AYN).
-            if ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U) {
-              UINT32 VsyncCfg = DisplayRegRead32 (0x0AE36288ULL);
-              DisplayRegWrite32 (0x0AE36288ULL, VsyncCfg | 0x00100000U);
+            // Command-Mode DSI0 panels (Retroid VTDR6130 / AYN), saving XBL's
+            // original INTF_1 TearCheck state for DisplayFreezeScanout().
+            mSm8550OrigDsiCmd =
+              ((DisplayRegRead32 (0x0AE94004ULL) & 0x5U) == 0x5U);
+            if (mSm8550OrigDsiCmd) {
+              mSm8550OrigVsyncCfg  = DisplayRegRead32 (0x0AE36288ULL);
+              mSm8550OrigTearEn    = DisplayRegRead32 (0x0AE36284ULL);
+              mSm8550OrigLineCntEn = DisplayRegRead32 (0x0AE360A8ULL);
+              DisplayRegWrite32 (
+                0x0AE36288ULL, mSm8550OrigVsyncCfg | 0x00100000U
+              );
               DisplayRegWrite32 (0x0AE36284ULL, 1U);
               DisplayRegWrite32 (0x0AE360A8ULL, 1U);
               __asm__ volatile ("dsb sy" : : : "memory");
@@ -625,7 +658,6 @@ DisplayBlit (
     }
 
     if (mSm8550PipeOk && mSm8550ShadowFb && FbSize == mSm8550FbSize) {
-      UINT32 WaitStartUs = DisplayNowUs ();
       UINTN  ScanoutIdx;
       UINTN  NextIdx;
       UINT32 FirstStrip = Y / 32U;
@@ -638,12 +670,7 @@ DisplayBlit (
       UINT64 DstBase;
       UINT8 *ShadowBytes = (UINT8 *)mSm8550ShadowFb;
 
-      while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
-             0U) {
-        if (DisplayNowUs () - WaitStartUs > 18000U) {
-          break;
-        }
-      }
+      Sm8550WaitIdle (mSm8550CtlBase, mSm8550FlushBit);
 
       ScanoutIdx =
         (mSm8550CanDoubleBuf &&
@@ -717,13 +744,7 @@ DisplayBlit (
       }
 
       if (!mSm8550CanDoubleBuf) {
-        WaitStartUs = DisplayNowUs ();
-        while ((DisplayRegRead32 (mSm8550CtlBase + 0x018ULL) & mSm8550FlushBit) !=
-               0U) {
-          if (DisplayNowUs () - WaitStartUs > 18000U) {
-            break;
-          }
-        }
+        Sm8550WaitIdle (mSm8550CtlBase, mSm8550FlushBit);
       }
       return;
     }
